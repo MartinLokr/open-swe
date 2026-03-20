@@ -36,6 +36,21 @@ from .utils.github_comments import (
 )
 from .utils.github_token import get_github_token_from_thread
 from .utils.github_user_email_map import GITHUB_USER_EMAIL_MAP
+from .utils.azure_devops_project_repo_map import get_azure_devops_repo_config_for_project
+from .utils.azure_devops_webhook import (
+    azure_devops_latest_user_comment_triggers_agent,
+    azure_devops_service_hook_should_process,
+    verify_azure_devops_webhook_secret,
+)
+from .utils.azure_devops_boards import (
+    extract_work_item_id_from_payload,
+    field_email_hint,
+    format_comments_for_prompt,
+    get_work_item,
+    get_work_item_comments,
+    parse_org_project_from_service_hook,
+    work_item_web_url,
+)
 from .utils.linear_team_repo_map import LINEAR_TEAM_TO_REPO
 from .utils.multimodal import dedupe_urls, extract_image_urls, fetch_image_block
 from .utils.slack import (
@@ -77,6 +92,29 @@ ALLOWED_GITHUB_ORGS: frozenset[str] = frozenset(
     for org in os.environ.get("ALLOWED_GITHUB_ORGS", "").split(",")
     if org.strip()
 )
+
+ALLOWED_AZURE_DEVOPS_ORGS: frozenset[str] = frozenset(
+    o.strip().lower()
+    for o in os.environ.get("ALLOWED_AZURE_DEVOPS_ORGS", "").split(",")
+    if o.strip()
+)
+
+AZURE_DEVOPS_WEBHOOK_SECRET = os.environ.get("AZURE_DEVOPS_WEBHOOK_SECRET", "")
+AZURE_DEVOPS_WEBHOOK_SECRET_HEADER = os.environ.get(
+    "AZURE_DEVOPS_WEBHOOK_SECRET_HEADER",
+    "X-Azure-DevOps-Webhook-Secret",
+)
+
+# Fallback repo when ``AZURE_DEVOPS_PROJECT_TO_REPO`` has no entry (all three required).
+AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_OWNER = os.environ.get(
+    "AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_OWNER", ""
+).strip()
+AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_PROJECT = os.environ.get(
+    "AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_PROJECT", ""
+).strip()
+AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_NAME = os.environ.get(
+    "AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_NAME", ""
+).strip()
 
 LINEAR_API_KEY = os.environ.get("LINEAR_API_KEY", "")
 
@@ -266,6 +304,48 @@ def generate_thread_id_from_slack_thread(channel_id: str, thread_id: str) -> str
     composite = f"{channel_id}:{thread_id}"
     md5_hex = hashlib.md5(composite.encode("utf-8")).hexdigest()
     return str(uuid.UUID(hex=md5_hex))
+
+
+def generate_thread_id_from_azure_devops_work_item(
+    organization: str, project: str, work_item_id: int
+) -> str:
+    """Generate a deterministic thread ID from an Azure DevOps work item."""
+    key = (
+        f"ado-workitem:{organization.strip().lower()}:"
+        f"{project.strip().lower()}:{work_item_id}"
+    )
+    hash_bytes = hashlib.sha256(key.encode()).hexdigest()
+    return (
+        f"{hash_bytes[:8]}-{hash_bytes[8:12]}-{hash_bytes[12:16]}-"
+        f"{hash_bytes[16:20]}-{hash_bytes[20:32]}"
+    )
+
+
+def _is_azure_devops_org_allowed(organization: str) -> bool:
+    if not ALLOWED_AZURE_DEVOPS_ORGS:
+        return True
+    return organization.strip().lower() in ALLOWED_AZURE_DEVOPS_ORGS
+
+
+def _resolve_azure_devops_webhook_repo_config(
+    organization: str, project: str
+) -> dict[str, Any] | None:
+    """Map Azure DevOps org/project to ``configurable.repo`` (Azure DevOps Git)."""
+    cfg = get_azure_devops_repo_config_for_project(organization, project)
+    if cfg:
+        return cfg
+    if (
+        AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_OWNER
+        and AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_PROJECT
+        and AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_NAME
+    ):
+        return {
+            "scm_provider": "azure_devops",
+            "owner": AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_OWNER,
+            "project": AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_PROJECT,
+            "name": AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_NAME,
+        }
+    return None
 
 
 def _extract_repo_config_from_thread(thread: dict[str, Any]) -> dict[str, str] | None:
@@ -810,6 +890,117 @@ async def process_slack_mention(event_data: dict[str, Any], repo_config: dict[st
     )
 
 
+async def process_azure_devops_work_item(
+    organization: str,
+    project: str,
+    work_item_id: int,
+    repo_config: dict[str, Any],
+) -> None:
+    """Start or queue an agent run from an Azure DevOps work item (Service Hook)."""
+    pat = os.environ.get("AZURE_DEVOPS_PAT", "")
+    if not pat:
+        logger.error("AZURE_DEVOPS_PAT not set; cannot process work item %s", work_item_id)
+        return
+
+    thread_id = generate_thread_id_from_azure_devops_work_item(
+        organization, project, work_item_id
+    )
+
+    item = await get_work_item(organization, project, work_item_id, pat)
+    if not item:
+        logger.error("Failed to load work item %s", work_item_id)
+        return
+
+    comments = await get_work_item_comments(organization, project, work_item_id, pat)
+    if not azure_devops_latest_user_comment_triggers_agent(comments):
+        logger.info(
+            "Skipping Azure DevOps work item %s: latest user comment does not mention @openswe",
+            work_item_id,
+        )
+        return
+
+    fields = item.get("fields") or {}
+    title = fields.get("System.Title") or "Untitled"
+    description = fields.get("System.Description") or "No description"
+    comments_text = format_comments_for_prompt(comments)
+    user_email = field_email_hint(fields)
+    user_name = ""
+    assigned = fields.get("System.AssignedTo")
+    if isinstance(assigned, dict):
+        user_name = str(assigned.get("displayName") or "")
+
+    wi_url = work_item_web_url(organization, project, work_item_id)
+    triggered_by = f"## Triggered by: {user_name}\n\n" if user_name else ""
+    tag_instruction = (
+        "Use `azure_devops_work_item_comment` to post updates on this work item. "
+        f"If you need input from {user_name}, @mention them in the comment text."
+        if user_name
+        else "Use `azure_devops_work_item_comment` to post updates on this work item."
+    )
+    prompt = (
+        "Please work on the following Azure DevOps work item:\n\n"
+        f"## Title: {title}\n\n"
+        f"{triggered_by}"
+        f"## Work item ID: {work_item_id}\n"
+        f"**URL:** {wi_url}\n\n"
+        f"## Description:\n{description}\n"
+        f"{comments_text}\n\n"
+        "Analyze the request and implement changes in the repository. "
+        "When finished, call `commit_and_open_pr` and then `azure_devops_work_item_comment` "
+        f"with a summary and PR link. {tag_instruction}"
+    )
+
+    image_urls: list[str] = []
+    description_image_urls = extract_image_urls(description)
+    if description_image_urls:
+        image_urls.extend(description_image_urls)
+
+    content_blocks: list[dict[str, Any]] = [create_text_block(prompt)]
+    if image_urls:
+        image_urls = dedupe_urls(image_urls)
+        async with httpx.AsyncClient() as client:
+            for image_url in image_urls:
+                image_block = await fetch_image_block(image_url, client)
+                if image_block:
+                    content_blocks.append(image_block)
+
+    configurable: dict[str, Any] = {
+        "repo": repo_config,
+        "source": "azure_devops",
+        "user_email": user_email,
+        "azure_devops_work_item": {
+            "id": work_item_id,
+            "organization": organization,
+            "project": project,
+            "url": wi_url,
+            "triggering_user_name": user_name or "",
+        },
+    }
+
+    thread_active = await is_thread_active(thread_id)
+    if thread_active:
+        logger.info("Thread %s busy; queueing Azure DevOps work item message", thread_id)
+        queued = await queue_message_for_thread(thread_id, {"text": prompt, "image_urls": image_urls})
+        if not queued:
+            logger.error("Failed to queue message for thread %s", thread_id)
+        return
+
+    logger.info(
+        "Creating LangGraph run for Azure DevOps work item %s thread %s",
+        work_item_id,
+        thread_id,
+    )
+    langgraph_client = get_client(url=LANGGRAPH_URL)
+    await langgraph_client.runs.create(
+        thread_id,
+        "agent",
+        input={"messages": [{"role": "user", "content": content_blocks}]},
+        config={"configurable": configurable, "metadata": _AGENT_VERSION_METADATA},
+        if_not_exists="create",
+        multitask_strategy="interrupt",
+    )
+
+
 def verify_linear_signature(body: bytes, signature: str, secret: str) -> bool:
     """Verify the Linear webhook signature.
 
@@ -952,6 +1143,84 @@ async def linear_webhook(  # noqa: PLR0911, PLR0912, PLR0915
 async def linear_webhook_verify() -> dict[str, str]:
     """Verify endpoint for Linear webhook setup."""
     return {"status": "ok", "message": "Linear webhook endpoint is active"}
+
+
+@app.post("/webhooks/azure-devops")
+async def azure_devops_webhook(
+    request: Request, background_tasks: BackgroundTasks
+) -> dict[str, str]:
+    """Handle Azure DevOps Service Hooks (e.g. work item commented → @openswe)."""
+    if not verify_azure_devops_webhook_secret(
+        request,
+        AZURE_DEVOPS_WEBHOOK_SECRET,
+        header_name=AZURE_DEVOPS_WEBHOOK_SECRET_HEADER,
+    ):
+        logger.warning("Invalid or missing Azure DevOps webhook secret")
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    body = await request.body()
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        logger.exception("Failed to parse Azure DevOps webhook JSON")
+        return {"status": "error", "message": "Invalid JSON"}
+
+    if not azure_devops_service_hook_should_process(payload):
+        return {
+            "status": "ignored",
+            "reason": "Unsupported event or missing @openswe in payload",
+        }
+
+    organization, project = parse_org_project_from_service_hook(payload)
+    if not organization or not project:
+        logger.warning("Could not parse organization/project from Azure DevOps webhook")
+        return {"status": "ignored", "reason": "Missing organization or project in payload"}
+
+    if not _is_azure_devops_org_allowed(organization):
+        logger.warning(
+            "Rejecting Azure DevOps webhook: org '%s' not in ALLOWED_AZURE_DEVOPS_ORGS",
+            organization,
+        )
+        return {"status": "ignored", "reason": "Organization not in allowlist"}
+
+    work_item_id = extract_work_item_id_from_payload(payload)
+    if work_item_id is None:
+        logger.warning("Azure DevOps webhook missing work item id")
+        return {"status": "ignored", "reason": "Missing work item id"}
+
+    repo_config = _resolve_azure_devops_webhook_repo_config(organization, project)
+    if not repo_config:
+        logger.warning(
+            "No repo mapping for Azure DevOps org/project %s/%s — configure "
+            "AZURE_DEVOPS_PROJECT_TO_REPO or AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_* env vars",
+            organization,
+            project,
+        )
+        return {"status": "ignored", "reason": "No repository mapping for this project"}
+
+    logger.info(
+        "Accepted Azure DevOps webhook for work item %s in %s/%s",
+        work_item_id,
+        organization,
+        project,
+    )
+    background_tasks.add_task(
+        process_azure_devops_work_item,
+        organization,
+        project,
+        work_item_id,
+        repo_config,
+    )
+    return {
+        "status": "accepted",
+        "message": f"Processing work item {work_item_id}",
+    }
+
+
+@app.get("/webhooks/azure-devops")
+async def azure_devops_webhook_verify() -> dict[str, str]:
+    """Verify endpoint for Azure DevOps Service Hook URL checks."""
+    return {"status": "ok", "message": "Azure DevOps webhook endpoint is active"}
 
 
 @app.post("/webhooks/slack")

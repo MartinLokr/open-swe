@@ -325,6 +325,18 @@ GITHUB_OAUTH_PROVIDER_ID=""            # The provider ID from steps 3a / 4b
 # Leave empty to allow all orgs.
 ALLOWED_GITHUB_ORGS=""                 # e.g. "my-org,my-other-org"
 
+# === Azure DevOps Git (optional) ===
+# Only when configurable.repo uses scm_provider: azure_devops — see CUSTOMIZATION.md §7
+AZURE_DEVOPS_PAT=""                    # PAT: Code + PRs; add Work items (Read & write) for Boards webhook
+# === Azure DevOps Service Hook (optional, Boards → agent) ===
+AZURE_DEVOPS_WEBHOOK_SECRET=""         # Must match custom HTTP header on the subscription
+# AZURE_DEVOPS_WEBHOOK_SECRET_HEADER="X-Azure-DevOps-Webhook-Secret"
+# ALLOWED_AZURE_DEVOPS_ORGS=""         # Optional: restrict DevOps orgs (comma-separated, lowercase)
+# If agent/utils/azure_devops_project_repo_map.py is empty, set all three defaults:
+# AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_OWNER=""
+# AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_PROJECT=""
+# AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_NAME=""
+
 # === Linear (if using Linear trigger) ===
 LINEAR_API_KEY=""                      # From step 5
 LINEAR_WEBHOOK_SECRET=""               # From step 5
@@ -421,7 +433,7 @@ The `langgraph.json` at the project root already defines the graph entry point a
 - Verify ngrok is running and the URL matches what's configured in GitHub/Linear/Slack
 - Check the ngrok web inspector at `http://localhost:4040` for incoming requests
 - Ensure you enabled the correct event types (Comments → Create for Linear, `app_mention` for Slack, Issues + Issue comment for GitHub)
-- **Webhook secrets are required** — if `GITHUB_WEBHOOK_SECRET`, `LINEAR_WEBHOOK_SECRET`, or `SLACK_SIGNING_SECRET` is not set, all requests to that endpoint will be rejected with 401
+- **Webhook secrets are required** — if `GITHUB_WEBHOOK_SECRET`, `LINEAR_WEBHOOK_SECRET`, `SLACK_SIGNING_SECRET`, or `AZURE_DEVOPS_WEBHOOK_SECRET` (for the Azure DevOps endpoint) is not set, requests to that endpoint will be rejected with 401
 
 ### GitHub authentication errors
 

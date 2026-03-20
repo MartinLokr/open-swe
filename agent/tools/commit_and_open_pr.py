@@ -1,12 +1,11 @@
 import asyncio
 import logging
+import os
 from typing import Any
 
 from langgraph.config import get_config
 
 from ..utils.github import (
-    create_github_pr,
-    get_github_default_branch,
     git_add_all,
     git_checkout_branch,
     git_commit,
@@ -19,6 +18,10 @@ from ..utils.github import (
 )
 from ..utils.github_token import get_github_token
 from ..utils.sandbox_paths import resolve_repo_dir
+from ..utils.scm_pull_request import (
+    azure_devops_organization,
+    pull_request_client_from_repo_config,
+)
 from ..utils.sandbox_state import get_sandbox_backend_sync
 
 logger = logging.getLogger(__name__)
@@ -117,9 +120,20 @@ def commit_and_open_pr(
             return {"success": False, "error": "Missing thread_id in config", "pr_url": None}
 
         repo_config = configurable.get("repo", {})
-        repo_owner = repo_config.get("owner")
+        scm = (repo_config.get("scm_provider") or "github").lower()
         repo_name = repo_config.get("name")
-        if not repo_owner or not repo_name:
+        if scm == "azure_devops":
+            if not (
+                azure_devops_organization(repo_config)
+                and repo_config.get("project")
+                and repo_name
+            ):
+                return {
+                    "success": False,
+                    "error": "Azure DevOps repo requires owner (or organization), project, and name",
+                    "pr_url": None,
+                }
+        elif not repo_config.get("owner") or not repo_name:
             return {
                 "success": False,
                 "error": "Missing repo owner/name in config",
@@ -167,16 +181,33 @@ def commit_and_open_pr(
                     "pr_url": None,
                 }
 
-        github_token = get_github_token()
-        if not github_token:
-            logger.error("commit_and_open_pr missing GitHub token for thread %s", thread_id)
-            return {
-                "success": False,
-                "error": "Missing GitHub token",
-                "pr_url": None,
-            }
+        if scm == "azure_devops":
+            scm_token = os.environ.get("AZURE_DEVOPS_PAT") or configurable.get(
+                "azure_devops_pat",
+            )
+            cred_host = "dev.azure.com"
+            if not scm_token:
+                logger.error(
+                    "commit_and_open_pr missing AZURE_DEVOPS_PAT for thread %s",
+                    thread_id,
+                )
+                return {
+                    "success": False,
+                    "error": "Missing Azure DevOps PAT (set AZURE_DEVOPS_PAT)",
+                    "pr_url": None,
+                }
+        else:
+            scm_token = get_github_token()
+            cred_host = None
+            if not scm_token:
+                logger.error("commit_and_open_pr missing GitHub token for thread %s", thread_id)
+                return {
+                    "success": False,
+                    "error": "Missing GitHub token",
+                    "pr_url": None,
+                }
 
-        push_result = git_push(sandbox_backend, repo_dir, target_branch, github_token)
+        push_result = git_push(sandbox_backend, repo_dir, target_branch, scm_token, credential_host=cred_host)
         if push_result.exit_code != 0:
             return {
                 "success": False,
@@ -184,23 +215,23 @@ def commit_and_open_pr(
                 "pr_url": None,
             }
 
-        base_branch = asyncio.run(get_github_default_branch(repo_owner, repo_name, github_token))
-        pr_url, _pr_number, pr_existing = asyncio.run(
-            create_github_pr(
-                repo_owner=repo_owner,
-                repo_name=repo_name,
-                github_token=github_token,
+        pr_client = pull_request_client_from_repo_config(repo_config, scm_token)
+
+        async def _create_pr() -> tuple[str | None, int | None, bool]:
+            base_branch = await pr_client.get_default_branch()
+            return await pr_client.create_pull_request(
                 title=title,
+                body=body,
                 head_branch=target_branch,
                 base_branch=base_branch,
-                body=body,
             )
-        )
+
+        pr_url, _pr_number, pr_existing = asyncio.run(_create_pr())
 
         if not pr_url:
             return {
                 "success": False,
-                "error": "Failed to create GitHub PR",
+                "error": "Failed to create pull request",
                 "pr_url": None,
                 "pr_existing": False,
             }

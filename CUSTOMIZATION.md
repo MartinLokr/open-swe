@@ -177,7 +177,7 @@ Open SWE ships with five custom tools on top of the built-in Deep Agents tools (
 
 | Tool | File | Purpose |
 |---|---|---|
-| `commit_and_open_pr` | `agent/tools/commit_and_open_pr.py` | Git commit + GitHub draft PR |
+| `commit_and_open_pr` | `agent/tools/commit_and_open_pr.py` | Git commit + draft PR (GitHub or Azure DevOps Git) |
 | `fetch_url` | `agent/tools/fetch_url.py` | Fetch web pages as markdown |
 | `http_request` | `agent/tools/http_request.py` | HTTP API calls |
 | `linear_comment` | `agent/tools/linear_comment.py` | Post comments on Linear tickets |
@@ -253,7 +253,7 @@ return create_deep_agent(tools=tools, ...)
 
 ## 4. Triggers
 
-Open SWE supports three invocation surfaces: Linear, Slack, and GitHub. Each is implemented as a webhook endpoint in `agent/webapp.py`. You can add, remove, or modify triggers independently.
+Open SWE supports **Linear**, **Slack**, **GitHub**, and optional **Azure DevOps Boards** (Service Hooks). Each is implemented as a webhook endpoint in `agent/webapp.py` (or dedicated `azure_devops_*` helper modules). You can add, remove, or modify triggers independently.
 
 ### Removing a trigger
 
@@ -263,6 +263,7 @@ To fully remove a trigger's code, delete the corresponding endpoint from `agent/
 
 - **Linear**: `linear_webhook()` and `process_linear_issue()`
 - **Slack**: `slack_webhook()` and `process_slack_mention()`
+- **Azure DevOps**: `azure_devops_webhook()` and `process_azure_devops_work_item()` (and related helpers under `agent/utils/azure_devops_*.py`, `azure_devops_boards.py`)
 
 ### Customizing Linear routing
 
@@ -279,6 +280,10 @@ LINEAR_TEAM_TO_REPO = {
     },
 }
 ```
+
+### Customizing Azure DevOps Boards routing
+
+Map each **DevOps organization + project** to an Azure DevOps Git `repo` dict in `agent/utils/azure_devops_project_repo_map.py` (keys like `"myorg/my-project"`). Alternatively, set `AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_OWNER`, `AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_PROJECT`, and `AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_NAME` for a single default. See §7 for PAT scopes and Service Hook setup.
 
 ### Customizing Slack routing
 
@@ -343,9 +348,24 @@ def my_trigger_reply(message: str) -> dict:
 ```
 
 The key fields in `config.configurable` are:
-- `repo`: `{"owner": "...", "name": "..."}` — which GitHub repo to work on
+- `repo`: GitHub shape `{"owner": "...", "name": "..."}`, or Azure DevOps Git shape below — which repo to work on
 - `source`: string identifying the trigger (used for auth routing and communication)
 - `user_email`: the triggering user's email (for GitHub OAuth resolution)
+
+For **Azure DevOps Git**, use the same `owner` and `name` keys as GitHub (`owner` = Azure DevOps organization), plus **`project`** (Azure DevOps’s extra segment in the REST path):
+
+```python
+repo_config = {
+    "scm_provider": "azure_devops",
+    "owner": "my-org",
+    "project": "MyProject",
+    "name": "my-repo",
+}
+```
+
+(`organization` is still accepted as an alias for `owner` if you prefer that name.)
+
+Set `AZURE_DEVOPS_PAT` in the environment (see [Installation Guide](INSTALLATION.md#6-environment-variables)). The sandbox must clone the repo over **HTTPS** from `dev.azure.com` so `git push` can use the same PAT.
 
 ---
 
@@ -405,3 +425,69 @@ middleware=[
     run_ci_check,  # new middleware
 ],
 ```
+
+---
+
+## 7. Azure DevOps Git
+
+Open SWE can open **draft pull requests** in Azure DevOps Git (same `commit_and_open_pr` tool and `open_pr_if_needed` middleware as GitHub). GitHub App + OAuth still apply to GitHub-hosted repos; Azure DevOps uses a **personal access token (PAT)**.
+
+### Environment
+
+| Variable | Required when | Purpose |
+|---|---|---|
+| `AZURE_DEVOPS_PAT` | `repo.scm_provider == "azure_devops"` | PAT for REST (create PR) and HTTPS `git push` to `dev.azure.com` |
+
+Optionally pass `azure_devops_pat` in `configurable` for the same value if you cannot use env vars.
+
+### PAT scopes
+
+Create a PAT in Azure DevOps with at least:
+
+- **Code**: Read & write  
+- **Pull requests**: Read & write  
+
+### Repository configuration
+
+Same shape as GitHub for org + repo (`owner`, `name`), plus `project`. Example:
+
+```python
+"repo": {
+    "scm_provider": "azure_devops",
+    "owner": "contoso",
+    "project": "Engineering",
+    "name": "api-service",
+}
+```
+
+### Sandbox clone URL
+
+For **`scm_provider: "azure_devops"`**, the agent clones `https://dev.azure.com/{owner}/{project}/_git/{name}.git` in the sandbox using `AZURE_DEVOPS_PAT`. For other ways to run against Azure DevOps (e.g. custom templates), the remote must still be HTTPS under `dev.azure.com` so push credentials work.
+
+### `repo` config per run
+
+- **GitHub** (default): omit `scm_provider` or set `"github"`; use `owner` + `name`. Auth: GitHub App installation token and optional per-user OAuth.
+- **Azure DevOps Git**: `scm_provider: "azure_devops"` plus `owner`, `project`, `name`; auth: `AZURE_DEVOPS_PAT` for push + REST.
+
+### What works with GitHub vs Azure DevOps Git
+
+Stock Open SWE is **GitHub-first** for GitHub webhooks. Azure DevOps supports **clone + push + draft PR**, optional **Boards Service Hooks**, and PAT-based auth.
+
+| Capability | GitHub-hosted repo | Azure DevOps Git repo |
+|---|---|---|
+| **Clone into sandbox** | GitHub App (standard agent setup) | Automatic when `scm_provider` is `azure_devops` (HTTPS clone URL built from `owner` / `project` / `name`) |
+| **Git push** | App token or user OAuth | `AZURE_DEVOPS_PAT` (credential helper for `dev.azure.com`) |
+| **Draft pull request** | `commit_and_open_pr`, `open_pr_if_needed` | Same tools — REST create PR in Azure DevOps |
+| **Trigger: Linear** | Yes — `LINEAR_TEAM_TO_REPO` → `owner` / `name` | Only if routing supplies Azure DevOps `repo` config |
+| **Trigger: Slack** | Yes — `repo:owner/name` or defaults | Only if routing supplies Azure DevOps `repo` config |
+| **Trigger: GitHub** (e.g. `@openswe` on PR/issue) | Yes | **No** — no Azure Repos PR-comment webhook in stock code |
+| **Trigger: Azure Boards** (work item commented + `@openswe`) | — | **Yes** — `POST /webhooks/azure-devops`; map project → repo via `agent/utils/azure_devops_project_repo_map.py` or `AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_*` env vars (see [Installation](INSTALLATION.md)) |
+| **Follow-up on existing PR** (review thread) | GitHub webhook flow | **Not** supported out of the box for Azure DevOps PRs |
+
+### Azure DevOps Boards (Service Hooks)
+
+1. In Azure DevOps: **Project settings → Service hooks → New subscription** → event **Work item commented** (or equivalent) → Webhook URL `https://<host>/webhooks/azure-devops`.
+2. Under **Additional settings**, add an HTTP header, e.g. `X-Azure-DevOps-Webhook-Secret: <random secret>`, and set the same value in `AZURE_DEVOPS_WEBHOOK_SECRET`.
+3. Map **organization + project** to a Git repo: edit `AZURE_DEVOPS_PROJECT_TO_REPO` in `agent/utils/azure_devops_project_repo_map.py` (keys like `org/project`), **or** set `AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_OWNER`, `AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_PROJECT`, and `AZURE_DEVOPS_WEBHOOK_DEFAULT_REPO_NAME` for a single default repo.
+4. PAT must include **Work items (Read & write)** for comments, plus **Code** and **Pull requests** for git/PR. Use `@openswe` in the work item comment to trigger; agent replies with `azure_devops_work_item_comment` (prefixed with `[Open SWE]` to avoid webhook loops).
+5. Optional: `ALLOWED_AZURE_DEVOPS_ORGS` (comma-separated) to restrict which DevOps organizations are accepted.

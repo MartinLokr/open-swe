@@ -1,8 +1,9 @@
-"""After-agent middleware that creates a GitHub PR if needed.
+"""After-agent middleware that creates a pull request if needed.
 
 Runs once after the agent finishes as a safety net. If the agent called
 ``commit_and_open_pr`` and it already succeeded, this is a no-op. Otherwise it
-commits any remaining changes, pushes to a feature branch, and opens a GitHub PR.
+commits any remaining changes, pushes to a feature branch, and opens a PR
+(GitHub or Azure DevOps depending on ``repo.scm_provider``).
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json as _json
 import logging
+import os
 from typing import Any
 
 from langchain.agents.middleware import AgentState, after_agent
@@ -17,8 +19,6 @@ from langgraph.config import get_config
 from langgraph.runtime import Runtime
 
 from ..utils.github import (
-    create_github_pr,
-    get_github_default_branch,
     git_add_all,
     git_checkout_branch,
     git_commit,
@@ -31,6 +31,10 @@ from ..utils.github import (
 )
 from ..utils.github_token import get_github_token
 from ..utils.sandbox_paths import aresolve_repo_dir
+from ..utils.scm_pull_request import (
+    azure_devops_organization,
+    pull_request_client_from_repo_config,
+)
 from ..utils.sandbox_state import get_sandbox_backend
 
 logger = logging.getLogger(__name__)
@@ -89,11 +93,15 @@ async def open_pr_if_needed(
             raise ValueError("No thread_id found in config")
 
         repo_config = configurable.get("repo", {})
-        repo_owner = repo_config.get("owner")
+        scm = (repo_config.get("scm_provider") or "github").lower()
         repo_name = repo_config.get("name")
 
         sandbox_backend = await get_sandbox_backend(thread_id)
         if not sandbox_backend or not repo_name:
+            return None
+        if scm == "azure_devops" and not (
+            azure_devops_organization(repo_config) and repo_config.get("project")
+        ):
             return None
         repo_dir = await aresolve_repo_dir(sandbox_backend, repo_name)
 
@@ -130,24 +138,29 @@ async def open_pr_if_needed(
         await asyncio.to_thread(git_add_all, sandbox_backend, repo_dir)
         await asyncio.to_thread(git_commit, sandbox_backend, repo_dir, commit_message)
 
-        github_token = get_github_token()
+        if scm == "azure_devops":
+            scm_token = os.environ.get("AZURE_DEVOPS_PAT") or configurable.get(
+                "azure_devops_pat",
+            )
+            cred_host = "dev.azure.com"
+        else:
+            scm_token = get_github_token()
+            cred_host = None
 
-        if github_token:
+        if scm_token:
             await asyncio.to_thread(
-                git_push, sandbox_backend, repo_dir, target_branch, github_token
+                git_push, sandbox_backend, repo_dir, target_branch, scm_token, credential_host=cred_host,
             )
 
-            base_branch = await get_github_default_branch(repo_owner, repo_name, github_token)
+            pr_client = pull_request_client_from_repo_config(repo_config, scm_token)
+            base_branch = await pr_client.get_default_branch()
             logger.info("Using base branch: %s", base_branch)
 
-            await create_github_pr(
-                repo_owner=repo_owner,
-                repo_name=repo_name,
-                github_token=github_token,
+            await pr_client.create_pull_request(
                 title=pr_title,
+                body=pr_body,
                 head_branch=target_branch,
                 base_branch=base_branch,
-                body=pr_body,
             )
 
         logger.info("After-agent middleware completed successfully")

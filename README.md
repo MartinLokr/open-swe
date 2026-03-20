@@ -70,7 +70,7 @@ Stripe's key insight: *tool curation matters more than tool quantity.* Open SWE 
 | `execute` | Shell commands in the sandbox |
 | `fetch_url` | Fetch web pages as markdown |
 | `http_request` | API calls (GET, POST, etc.) |
-| `commit_and_open_pr` | Git commit + open a GitHub draft PR |
+| `commit_and_open_pr` | Git commit + open a draft PR (GitHub or Azure DevOps Git) |
 | `linear_comment` | Post updates to Linear tickets |
 | `slack_thread_reply` | Reply in Slack threads |
 
@@ -102,6 +102,7 @@ All three companies in the article converge on **Slack as the primary invocation
 - **Slack** — Mention the bot in any thread. Supports `repo:owner/name` syntax to specify which repo to work on. The agent replies in-thread with status updates and PR links.
 - **Linear** — Comment `@openswe` on any issue. The agent reads the full issue context, reacts with 👀 to acknowledge, and posts results back as comments.
 - **GitHub** — Tag `@openswe` in PR comments on agent-created PRs to have it address review feedback and push fixes to the same branch.
+- **Azure DevOps Boards** (optional) — Service Hook on work item comments with `@openswe`; see [Customization](CUSTOMIZATION.md#7-azure-devops-git).
 
 Each invocation creates a deterministic thread ID, so follow-up messages on the same issue or thread route to the same running agent.
 
@@ -134,7 +135,7 @@ This is an area where you can extend Open SWE for your org: add deterministic CI
 - **Message it while it's running** — send follow-up messages mid-task and it'll pick them up before its next step
 - **Run multiple tasks in parallel** — each task runs in its own isolated cloud sandbox
 - **GitHub OAuth built-in** — authenticates with your GitHub account automatically
-- **Opens PRs automatically** — commits changes and opens a draft PR when done, linked back to your ticket
+- **Opens PRs automatically** — commits changes and opens a draft PR (GitHub or [Azure DevOps Git](CUSTOMIZATION.md#7-azure-devops-git)) when done, linked back to your ticket
 - **Subagent support** — the agent can spawn child agents for parallel subtasks
 
 ---
@@ -142,7 +143,7 @@ This is an area where you can extend Open SWE for your org: add deterministic CI
 ## Getting Started
 
 - **[Installation Guide](INSTALLATION.md)** — GitHub App creation, LangSmith, Linear/Slack/GitHub triggers, and production deployment
-- **[Customization Guide](CUSTOMIZATION.md)** — swap the sandbox, model, tools, triggers, system prompt, and middleware for your org
+- **[Customization Guide](CUSTOMIZATION.md)** — swap the sandbox, model, tools, triggers, system prompt, middleware, and optional [Azure DevOps Git](CUSTOMIZATION.md#7-azure-devops-git) for PRs
 
 ## License
 

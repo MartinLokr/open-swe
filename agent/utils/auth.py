@@ -17,6 +17,7 @@ from ..encryption import encrypt_token
 from .github_app import get_github_app_installation_token
 from .github_token import get_github_token_from_thread
 from .github_user_email_map import GITHUB_USER_EMAIL_MAP
+from .azure_devops_boards import add_work_item_comment
 from .linear import comment_on_linear_issue
 from .slack import post_slack_ephemeral_message, post_slack_thread_reply
 
@@ -55,12 +56,16 @@ def is_bot_token_only_mode() -> bool:
 def _retry_instruction(source: str) -> str:
     if source == "slack":
         return "Once authenticated, mention me again in this Slack thread to retry."
+    if source == "azure_devops":
+        return "Once resolved, add a work item comment mentioning @openswe to retry."
     return "Once authenticated, reply to this issue mentioning @openswe to retry."
 
 
 def _source_account_label(source: str) -> str:
     if source == "slack":
         return "Slack"
+    if source == "azure_devops":
+        return "Azure DevOps"
     return "Linear"
 
 
@@ -73,6 +78,8 @@ def _auth_link_text(source: str, auth_url: str) -> str:
 def _work_item_label(source: str) -> str:
     if source == "slack":
         return "thread"
+    if source == "azure_devops":
+        return "work item"
     return "issue"
 
 
@@ -262,6 +269,19 @@ async def leave_failure_comment(
             "Auth failure for GitHub-triggered run (no token to post comment): %s", message
         )
         return
+    if source == "azure_devops":
+        wi = configurable.get("azure_devops_work_item") or {}
+        org = wi.get("organization")
+        proj = wi.get("project")
+        wid = wi.get("id")
+        pat = os.environ.get("AZURE_DEVOPS_PAT", "")
+        if org and proj and wid is not None and pat:
+            await add_work_item_comment(str(org), str(proj), int(wid), pat, message)
+        else:
+            logger.warning(
+                "Cannot post Azure DevOps auth failure comment: missing work item context or PAT"
+            )
+        return
     raise ValueError(f"Unknown source: {source}")
 
 
@@ -373,10 +393,20 @@ async def resolve_github_token(config: RunnableConfig, thread_id: str) -> tuple[
     Raises:
         RuntimeError: If source is missing or token resolution fails.
     """
+    configurable = config["configurable"]
+    repo_cfg = configurable.get("repo") or {}
+    scm = (repo_cfg.get("scm_provider") or "github").lower()
+    if scm == "azure_devops":
+        pat = os.environ.get("AZURE_DEVOPS_PAT") or configurable.get("azure_devops_pat")
+        if not pat:
+            logger.error("Missing AZURE_DEVOPS_PAT for Azure DevOps repo (thread %s)", thread_id)
+            raise RuntimeError("Azure DevOps PAT required (set AZURE_DEVOPS_PAT)")
+        encrypted = await persist_encrypted_github_token(thread_id, pat)
+        return pat, encrypted
+
     if is_bot_token_only_mode():
         return await _resolve_bot_installation_token(thread_id)
 
-    configurable = config["configurable"]
     source = configurable.get("source")
     if not source:
         logger.error("Missing source for thread %s; cannot route auth failure responses", thread_id)

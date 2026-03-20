@@ -17,6 +17,8 @@ from langgraph_sdk import get_client
 warnings.filterwarnings("ignore", module="langchain_core._api.deprecation")
 
 import asyncio
+from typing import Any
+from urllib.parse import quote
 
 # Suppress Pydantic v1 compatibility warnings from langchain on Python 3.14+
 warnings.filterwarnings("ignore", message=".*Pydantic V1.*", category=UserWarning)
@@ -34,6 +36,7 @@ from .middleware import (
 )
 from .prompt import construct_system_prompt
 from .tools import (
+    azure_devops_work_item_comment,
     commit_and_open_pr,
     fetch_url,
     github_comment,
@@ -58,6 +61,7 @@ from .utils.github import (
     git_has_uncommitted_changes,
     is_valid_git_repo,
     remove_directory,
+    setup_azure_devops_git_credentials,
     setup_git_credentials,
 )
 from .utils.sandbox_paths import aresolve_repo_dir, aresolve_sandbox_work_dir
@@ -172,18 +176,132 @@ async def _clone_or_pull_repo_in_sandbox(  # noqa: PLR0915
     return repo_dir
 
 
+def _azure_devops_https_clone_url(organization: str, project: str, repository_name: str) -> str:
+    """Build encoded HTTPS clone URL for Azure DevOps Git."""
+    o = quote(organization.strip(), safe="")
+    p = quote(project.strip(), safe="")
+    n = quote(repository_name.strip(), safe="")
+    return f"https://dev.azure.com/{o}/{p}/_git/{n}.git"
+
+
+async def _clone_or_pull_azure_devops_repo_in_sandbox(
+    sandbox_backend: SandboxBackendProtocol,
+    organization: str,
+    project: str,
+    repository_name: str,
+    pat: str | None,
+) -> str:
+    """Clone or pull an Azure DevOps Git repo over HTTPS using a PAT."""
+    logger.info(
+        "Azure DevOps clone/pull for org=%s project=%s repo=%s",
+        organization,
+        project,
+        repository_name,
+    )
+    loop = asyncio.get_event_loop()
+    if not pat:
+        msg = "No Azure DevOps PAT provided"
+        logger.error(msg)
+        raise ValueError(msg)
+
+    work_dir = await aresolve_sandbox_work_dir(sandbox_backend)
+    repo_dir = await aresolve_repo_dir(sandbox_backend, repository_name)
+    clean_url = _azure_devops_https_clone_url(organization, project, repository_name)
+    cred_helper_arg = f"-c credential.helper='store --file={_CRED_FILE_PATH}'"
+    safe_repo_dir = shlex.quote(repo_dir)
+    safe_clean_url = shlex.quote(clean_url)
+
+    logger.info("Resolved sandbox work dir to %s", work_dir)
+
+    is_git_repo = await loop.run_in_executor(None, is_valid_git_repo, sandbox_backend, repo_dir)
+
+    if not is_git_repo:
+        logger.warning("Repo directory missing or not a valid git repo at %s, removing", repo_dir)
+        try:
+            removed = await loop.run_in_executor(None, remove_directory, sandbox_backend, repo_dir)
+            if not removed:
+                msg = f"Failed to remove invalid directory at {repo_dir}"
+                logger.error(msg)
+                raise RuntimeError(msg)
+            logger.info("Removed invalid directory, will clone fresh repo")
+        except Exception:
+            logger.exception("Failed to remove invalid directory")
+            raise
+    else:
+        logger.info("Repo exists at %s, checking for uncommitted changes", repo_dir)
+        has_changes = await loop.run_in_executor(
+            None, git_has_uncommitted_changes, sandbox_backend, repo_dir
+        )
+
+        if has_changes:
+            logger.warning("Repo has uncommitted changes at %s, skipping pull", repo_dir)
+            return repo_dir
+
+        logger.info("Repo is clean, pulling latest changes (Azure DevOps)")
+        await loop.run_in_executor(None, setup_azure_devops_git_credentials, sandbox_backend, pat)
+        try:
+            pull_result = await loop.run_in_executor(
+                None,
+                sandbox_backend.execute,
+                f"cd {repo_dir} && git {cred_helper_arg} pull origin $(git rev-parse --abbrev-ref HEAD)",
+            )
+            logger.debug("Git pull result: exit_code=%s", pull_result.exit_code)
+            if pull_result.exit_code != 0:
+                logger.warning(
+                    "Git pull failed with exit code %s: %s",
+                    pull_result.exit_code,
+                    pull_result.output[:200] if pull_result.output else "",
+                )
+        except Exception:
+            logger.exception("Failed to execute git pull")
+            raise
+        finally:
+            await loop.run_in_executor(None, cleanup_git_credentials, sandbox_backend)
+
+        logger.info("Repo updated at %s", repo_dir)
+        return repo_dir
+
+    logger.info("Cloning Azure DevOps repo to %s", repo_dir)
+    await loop.run_in_executor(None, setup_azure_devops_git_credentials, sandbox_backend, pat)
+    try:
+        result = await loop.run_in_executor(
+            None,
+            sandbox_backend.execute,
+            f"git {cred_helper_arg} clone {safe_clean_url} {safe_repo_dir}",
+        )
+        logger.debug("Git clone result: exit_code=%s", result.exit_code)
+    except Exception:
+        logger.exception("Failed to execute git clone")
+        raise
+    finally:
+        await loop.run_in_executor(None, cleanup_git_credentials, sandbox_backend)
+
+    if result.exit_code != 0:
+        msg = (
+            f"Failed to clone Azure DevOps repo {organization}/{project}/"
+            f"{repository_name}: {result.output}"
+        )
+        logger.error(msg)
+        raise RuntimeError(msg)
+
+    logger.info("Azure DevOps repo cloned successfully at %s", repo_dir)
+    return repo_dir
+
+
 async def _recreate_sandbox(
     thread_id: str,
-    repo_owner: str,
-    repo_name: str,
+    repo_config: dict[str, Any],
     *,
-    github_token: str | None,
+    git_token: str | None,
 ) -> tuple[SandboxBackendProtocol, str]:
     """Recreate a sandbox and clone the repo after a connection failure.
 
     Clears the stale cache entry, sets the SANDBOX_CREATING sentinel,
     creates a fresh sandbox, and clones the repo.
     """
+    repo_owner = repo_config.get("owner")
+    repo_name = repo_config.get("name")
+    scm = (repo_config.get("scm_provider") or "github").lower()
     SANDBOX_BACKENDS.pop(thread_id, None)
     await client.threads.update(
         thread_id=thread_id,
@@ -191,9 +309,23 @@ async def _recreate_sandbox(
     )
     try:
         sandbox_backend = await asyncio.to_thread(create_sandbox)
-        repo_dir = await _clone_or_pull_repo_in_sandbox(
-            sandbox_backend, repo_owner, repo_name, github_token
-        )
+        if scm == "azure_devops":
+            project = repo_config.get("project")
+            if not repo_owner or not project or not repo_name:
+                raise ValueError("Azure DevOps repo_config requires owner, project, and name")
+            repo_dir = await _clone_or_pull_azure_devops_repo_in_sandbox(
+                sandbox_backend,
+                str(repo_owner),
+                str(project),
+                str(repo_name),
+                git_token,
+            )
+        else:
+            if not repo_owner or not repo_name:
+                raise ValueError("GitHub repo_config requires owner and name")
+            repo_dir = await _clone_or_pull_repo_in_sandbox(
+                sandbox_backend, str(repo_owner), str(repo_name), git_token
+            )
     except Exception:
         logger.exception("Failed to recreate sandbox after connection failure")
         await client.threads.update(thread_id=thread_id, metadata={"sandbox_id": None})
@@ -243,6 +375,26 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
     repo_config = config["configurable"].get("repo", {})
     repo_owner = repo_config.get("owner")
     repo_name = repo_config.get("name")
+    scm = (repo_config.get("scm_provider") or "github").lower()
+    repo_project = repo_config.get("project")
+
+    def _repo_ready() -> bool:
+        if scm == "azure_devops":
+            return bool(repo_owner and repo_project and repo_name)
+        return bool(repo_owner and repo_name)
+
+    async def _clone_or_pull_for_repo(sb: SandboxBackendProtocol) -> str:
+        if scm == "azure_devops":
+            return await _clone_or_pull_azure_devops_repo_in_sandbox(
+                sb,
+                str(repo_owner),
+                str(repo_project),
+                str(repo_name),
+                github_token,
+            )
+        return await _clone_or_pull_repo_in_sandbox(
+            sb, str(repo_owner), str(repo_name), github_token
+        )
 
     if thread_id is None or not graph_loaded_for_execution(config):
         logger.info("No thread_id or not for execution, returning agent without sandbox")
@@ -266,19 +418,17 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
         metadata = get_config().get("metadata", {})
         repo_dir = metadata.get("repo_dir")
 
-        if repo_owner and repo_name:
-            logger.info("Pulling latest changes for repo %s/%s", repo_owner, repo_name)
+        if _repo_ready():
+            logger.info("Pulling latest changes for repo (scm=%s)", scm)
             try:
-                repo_dir = await _clone_or_pull_repo_in_sandbox(
-                    sandbox_backend, repo_owner, repo_name, github_token
-                )
+                repo_dir = await _clone_or_pull_for_repo(sandbox_backend)
             except SandboxClientError:
                 logger.warning(
                     "Cached sandbox is no longer reachable for thread %s, recreating sandbox",
                     thread_id,
                 )
                 sandbox_backend, repo_dir = await _recreate_sandbox(
-                    thread_id, repo_owner, repo_name, github_token=github_token
+                    thread_id, repo_config, git_token=github_token
                 )
             except Exception:
                 logger.exception("Failed to pull repo in cached sandbox")
@@ -294,11 +444,9 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
             logger.info("Sandbox created: %s", sandbox_backend.id)
 
             repo_dir = None
-            if repo_owner and repo_name:
-                logger.info("Cloning repo %s/%s into sandbox", repo_owner, repo_name)
-                repo_dir = await _clone_or_pull_repo_in_sandbox(
-                    sandbox_backend, repo_owner, repo_name, github_token
-                )
+            if _repo_ready():
+                logger.info("Cloning repo into sandbox (scm=%s)", scm)
+                repo_dir = await _clone_or_pull_for_repo(sandbox_backend)
                 logger.info("Repo cloned to %s", repo_dir)
 
                 await client.threads.update(
@@ -338,19 +486,17 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
         metadata = get_config().get("metadata", {})
         repo_dir = metadata.get("repo_dir")
 
-        if repo_owner and repo_name:
-            logger.info("Pulling latest changes for repo %s/%s", repo_owner, repo_name)
+        if _repo_ready():
+            logger.info("Pulling latest changes for repo (scm=%s)", scm)
             try:
-                repo_dir = await _clone_or_pull_repo_in_sandbox(
-                    sandbox_backend, repo_owner, repo_name, github_token
-                )
+                repo_dir = await _clone_or_pull_for_repo(sandbox_backend)
             except SandboxClientError:
                 logger.warning(
                     "Existing sandbox is no longer reachable for thread %s, recreating sandbox",
                     thread_id,
                 )
                 sandbox_backend, repo_dir = await _recreate_sandbox(
-                    thread_id, repo_owner, repo_name, github_token=github_token
+                    thread_id, repo_config, git_token=github_token
                 )
             except Exception:
                 logger.exception("Failed to pull repo in existing sandbox")
@@ -359,7 +505,10 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
     SANDBOX_BACKENDS[thread_id] = sandbox_backend
 
     if not repo_dir:
-        msg = "Cannot proceed: no repo was cloned. Set 'repo.owner' and 'repo.name' in the configurable config"
+        msg = (
+            "Cannot proceed: no repo was cloned. Set repo.owner and repo.name "
+            "(and for Azure DevOps, repo.project and scm_provider) in configurable."
+        )
         raise RuntimeError(msg)
 
     linear_issue = config["configurable"].get("linear_issue", {})
@@ -383,6 +532,7 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
             linear_comment,
             slack_thread_reply,
             github_comment,
+            azure_devops_work_item_comment,
         ],
         backend=sandbox_backend,
         middleware=[

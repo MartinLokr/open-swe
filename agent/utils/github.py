@@ -126,6 +126,14 @@ def setup_git_credentials(sandbox_backend: SandboxBackendProtocol, github_token:
     sandbox_backend.execute(f"chmod 600 {_CRED_FILE_PATH}")
 
 
+def setup_azure_devops_git_credentials(
+    sandbox_backend: SandboxBackendProtocol, pat: str
+) -> None:
+    """Write Azure DevOps PAT for HTTPS git against dev.azure.com."""
+    sandbox_backend.write(_CRED_FILE_PATH, f"https://pat:{pat}@dev.azure.com\n")
+    sandbox_backend.execute(f"chmod 600 {_CRED_FILE_PATH}")
+
+
 def cleanup_git_credentials(sandbox_backend: SandboxBackendProtocol) -> None:
     """Remove the temporary credentials file."""
     sandbox_backend.execute(f"rm -f {_CRED_FILE_PATH}")
@@ -146,12 +154,26 @@ def git_push(
     repo_dir: str,
     branch: str,
     github_token: str | None = None,
+    *,
+    credential_host: str | None = None,
 ) -> ExecuteResponse:
-    """Push the branch to origin, using a token if needed."""
+    """Push the branch to origin, using a token if needed.
+
+    credential_host:
+        None or omitted — GitHub (git:token@github.com).
+        \"dev.azure.com\" — Azure DevOps PAT (pat:token@dev.azure.com).
+    """
     safe_branch = shlex.quote(branch)
     if not github_token:
         return _run_git(sandbox_backend, repo_dir, f"git push origin {safe_branch}")
-    setup_git_credentials(sandbox_backend, github_token)
+    if credential_host == "dev.azure.com":
+        sandbox_backend.write(
+            _CRED_FILE_PATH,
+            f"https://pat:{github_token}@dev.azure.com\n",
+        )
+        sandbox_backend.execute(f"chmod 600 {_CRED_FILE_PATH}")
+    else:
+        setup_git_credentials(sandbox_backend, github_token)
     try:
         return _git_with_credentials(sandbox_backend, repo_dir, f"push origin {safe_branch}")
     finally:
