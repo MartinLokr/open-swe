@@ -17,8 +17,8 @@ from langgraph_sdk import get_client
 warnings.filterwarnings("ignore", module="langchain_core._api.deprecation")
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote
 
 # Suppress Pydantic v1 compatibility warnings from langchain on Python 3.14+
 warnings.filterwarnings("ignore", message=".*Pydantic V1.*", category=UserWarning)
@@ -44,7 +44,8 @@ from .tools import (
     linear_comment,
     slack_thread_reply,
 )
-from .utils.auth import resolve_github_token
+from .utils.auth import resolve_scm_token
+from .utils.azure_devops import azure_devops_git_credential_host, azure_devops_https_clone_url
 from .utils.model import make_model
 from .utils.sandbox import create_sandbox
 
@@ -68,7 +69,100 @@ from .utils.sandbox_paths import aresolve_repo_dir, aresolve_sandbox_work_dir
 from .utils.sandbox_state import SANDBOX_BACKENDS, get_sandbox_id_from_metadata
 
 
-async def _clone_or_pull_repo_in_sandbox(  # noqa: PLR0915
+async def _clone_or_pull_git_repo_in_sandbox(
+    sandbox_backend: SandboxBackendProtocol,
+    *,
+    repo_dir: str,
+    clean_url: str,
+    token: str,
+    setup_credentials: Callable[[SandboxBackendProtocol, str], None],
+    pull_log_message: str,
+    clone_started_log: str,
+    clone_failure_prefix: str,
+) -> str:
+    """Clone or pull a remote repo over HTTPS (shared GitHub / Azure DevOps implementation)."""
+    loop = asyncio.get_event_loop()
+    cred_helper_arg = f"-c credential.helper='store --file={_CRED_FILE_PATH}'"
+    safe_repo_dir = shlex.quote(repo_dir)
+    safe_clean_url = shlex.quote(clean_url)
+
+    work_dir = await aresolve_sandbox_work_dir(sandbox_backend)
+    logger.info("Resolved sandbox work dir to %s", work_dir)
+
+    is_git_repo = await loop.run_in_executor(None, is_valid_git_repo, sandbox_backend, repo_dir)
+
+    if not is_git_repo:
+        logger.warning("Repo directory missing or not a valid git repo at %s, removing", repo_dir)
+        try:
+            removed = await loop.run_in_executor(None, remove_directory, sandbox_backend, repo_dir)
+            if not removed:
+                msg = f"Failed to remove invalid directory at {repo_dir}"
+                logger.error(msg)
+                raise RuntimeError(msg)
+            logger.info("Removed invalid directory, will clone fresh repo")
+        except Exception:
+            logger.exception("Failed to remove invalid directory")
+            raise
+    else:
+        logger.info("Repo exists at %s, checking for uncommitted changes", repo_dir)
+        has_changes = await loop.run_in_executor(
+            None, git_has_uncommitted_changes, sandbox_backend, repo_dir
+        )
+
+        if has_changes:
+            logger.warning("Repo has uncommitted changes at %s, skipping pull", repo_dir)
+            return repo_dir
+
+        logger.info("Repo is clean, pulling latest changes %s", pull_log_message)
+
+        await loop.run_in_executor(None, setup_credentials, sandbox_backend, token)
+        try:
+            pull_result = await loop.run_in_executor(
+                None,
+                sandbox_backend.execute,
+                f"cd {repo_dir} && git {cred_helper_arg} pull origin $(git rev-parse --abbrev-ref HEAD)",
+            )
+            logger.debug("Git pull result: exit_code=%s", pull_result.exit_code)
+            if pull_result.exit_code != 0:
+                logger.warning(
+                    "Git pull failed with exit code %s: %s",
+                    pull_result.exit_code,
+                    pull_result.output[:200] if pull_result.output else "",
+                )
+        except Exception:
+            logger.exception("Failed to execute git pull")
+            raise
+        finally:
+            await loop.run_in_executor(None, cleanup_git_credentials, sandbox_backend)
+
+        logger.info("Repo updated at %s", repo_dir)
+        return repo_dir
+
+    logger.info("%s", clone_started_log)
+    await loop.run_in_executor(None, setup_credentials, sandbox_backend, token)
+    try:
+        result = await loop.run_in_executor(
+            None,
+            sandbox_backend.execute,
+            f"git {cred_helper_arg} clone {safe_clean_url} {safe_repo_dir}",
+        )
+        logger.debug("Git clone result: exit_code=%s", result.exit_code)
+    except Exception:
+        logger.exception("Failed to execute git clone")
+        raise
+    finally:
+        await loop.run_in_executor(None, cleanup_git_credentials, sandbox_backend)
+
+    if result.exit_code != 0:
+        msg = f"{clone_failure_prefix}{result.output}"
+        logger.error(msg)
+        raise RuntimeError(msg)
+
+    logger.info("Repo cloned successfully at %s", repo_dir)
+    return repo_dir
+
+
+async def _clone_or_pull_repo_in_sandbox(
     sandbox_backend: SandboxBackendProtocol,
     owner: str,
     repo: str,
@@ -86,7 +180,6 @@ async def _clone_or_pull_repo_in_sandbox(  # noqa: PLR0915
         Path to the cloned/updated repo directory
     """
     logger.info("_clone_or_pull_repo_in_sandbox called for %s/%s", owner, repo)
-    loop = asyncio.get_event_loop()
 
     token = github_token
     if not token:
@@ -94,94 +187,18 @@ async def _clone_or_pull_repo_in_sandbox(  # noqa: PLR0915
         logger.error(msg)
         raise ValueError(msg)
 
-    work_dir = await aresolve_sandbox_work_dir(sandbox_backend)
     repo_dir = await aresolve_repo_dir(sandbox_backend, repo)
     clean_url = f"https://github.com/{owner}/{repo}.git"
-    cred_helper_arg = f"-c credential.helper='store --file={_CRED_FILE_PATH}'"
-    safe_repo_dir = shlex.quote(repo_dir)
-    safe_clean_url = shlex.quote(clean_url)
-
-    logger.info("Resolved sandbox work dir to %s", work_dir)
-
-    is_git_repo = await loop.run_in_executor(None, is_valid_git_repo, sandbox_backend, repo_dir)
-
-    if not is_git_repo:
-        logger.warning("Repo directory missing or not a valid git repo at %s, removing", repo_dir)
-        try:
-            removed = await loop.run_in_executor(None, remove_directory, sandbox_backend, repo_dir)
-            if not removed:
-                msg = f"Failed to remove invalid directory at {repo_dir}"
-                logger.error(msg)
-                raise RuntimeError(msg)
-            logger.info("Removed invalid directory, will clone fresh repo")
-        except Exception:
-            logger.exception("Failed to remove invalid directory")
-            raise
-    else:
-        logger.info("Repo exists at %s, checking for uncommitted changes", repo_dir)
-        has_changes = await loop.run_in_executor(
-            None, git_has_uncommitted_changes, sandbox_backend, repo_dir
-        )
-
-        if has_changes:
-            logger.warning("Repo has uncommitted changes at %s, skipping pull", repo_dir)
-            return repo_dir
-
-        logger.info("Repo is clean, pulling latest changes from %s/%s", owner, repo)
-
-        await loop.run_in_executor(None, setup_git_credentials, sandbox_backend, token)
-        try:
-            pull_result = await loop.run_in_executor(
-                None,
-                sandbox_backend.execute,
-                f"cd {repo_dir} && git {cred_helper_arg} pull origin $(git rev-parse --abbrev-ref HEAD)",
-            )
-            logger.debug("Git pull result: exit_code=%s", pull_result.exit_code)
-            if pull_result.exit_code != 0:
-                logger.warning(
-                    "Git pull failed with exit code %s: %s",
-                    pull_result.exit_code,
-                    pull_result.output[:200] if pull_result.output else "",
-                )
-        except Exception:
-            logger.exception("Failed to execute git pull")
-            raise
-        finally:
-            await loop.run_in_executor(None, cleanup_git_credentials, sandbox_backend)
-
-        logger.info("Repo updated at %s", repo_dir)
-        return repo_dir
-
-    logger.info("Cloning repo %s/%s to %s", owner, repo, repo_dir)
-    await loop.run_in_executor(None, setup_git_credentials, sandbox_backend, token)
-    try:
-        result = await loop.run_in_executor(
-            None,
-            sandbox_backend.execute,
-            f"git {cred_helper_arg} clone {safe_clean_url} {safe_repo_dir}",
-        )
-        logger.debug("Git clone result: exit_code=%s", result.exit_code)
-    except Exception:
-        logger.exception("Failed to execute git clone")
-        raise
-    finally:
-        await loop.run_in_executor(None, cleanup_git_credentials, sandbox_backend)
-
-    if result.exit_code != 0:
-        msg = f"Failed to clone repo {owner}/{repo}: {result.output}"
-        logger.error(msg)
-        raise RuntimeError(msg)
-
-    logger.info("Repo cloned successfully at %s", repo_dir)
-    return repo_dir
-
-
-def _azure_devops_https_clone_url(organization: str, project: str, repository_name: str) -> str:
-    """Build encoded HTTPS clone URL for Azure DevOps Git."""
-    o = quote(organization.strip(), safe="")
-    p = quote(project.strip(), safe="")
-    n = quote(repository_name.strip(), safe="")
-    return f"https://dev.azure.com/{o}/{p}/_git/{n}.git"
+    return await _clone_or_pull_git_repo_in_sandbox(
+        sandbox_backend,
+        repo_dir=repo_dir,
+        clean_url=clean_url,
+        token=token,
+        setup_credentials=setup_git_credentials,
+        pull_log_message=f"from {owner}/{repo}",
+        clone_started_log=f"Cloning repo {owner}/{repo} to {repo_dir}",
+        clone_failure_prefix=f"Failed to clone repo {owner}/{repo}: ",
+    )
 
 
 async def _clone_or_pull_azure_devops_repo_in_sandbox(
@@ -198,94 +215,30 @@ async def _clone_or_pull_azure_devops_repo_in_sandbox(
         project,
         repository_name,
     )
-    loop = asyncio.get_event_loop()
     if not pat:
         msg = "No Azure DevOps PAT provided"
         logger.error(msg)
         raise ValueError(msg)
 
-    work_dir = await aresolve_sandbox_work_dir(sandbox_backend)
+    cred_host = azure_devops_git_credential_host(organization)
+
+    def _setup_ado_creds(sb: SandboxBackendProtocol, token: str) -> None:
+        setup_azure_devops_git_credentials(sb, token, credential_host=cred_host)
+
     repo_dir = await aresolve_repo_dir(sandbox_backend, repository_name)
-    clean_url = _azure_devops_https_clone_url(organization, project, repository_name)
-    cred_helper_arg = f"-c credential.helper='store --file={_CRED_FILE_PATH}'"
-    safe_repo_dir = shlex.quote(repo_dir)
-    safe_clean_url = shlex.quote(clean_url)
-
-    logger.info("Resolved sandbox work dir to %s", work_dir)
-
-    is_git_repo = await loop.run_in_executor(None, is_valid_git_repo, sandbox_backend, repo_dir)
-
-    if not is_git_repo:
-        logger.warning("Repo directory missing or not a valid git repo at %s, removing", repo_dir)
-        try:
-            removed = await loop.run_in_executor(None, remove_directory, sandbox_backend, repo_dir)
-            if not removed:
-                msg = f"Failed to remove invalid directory at {repo_dir}"
-                logger.error(msg)
-                raise RuntimeError(msg)
-            logger.info("Removed invalid directory, will clone fresh repo")
-        except Exception:
-            logger.exception("Failed to remove invalid directory")
-            raise
-    else:
-        logger.info("Repo exists at %s, checking for uncommitted changes", repo_dir)
-        has_changes = await loop.run_in_executor(
-            None, git_has_uncommitted_changes, sandbox_backend, repo_dir
-        )
-
-        if has_changes:
-            logger.warning("Repo has uncommitted changes at %s, skipping pull", repo_dir)
-            return repo_dir
-
-        logger.info("Repo is clean, pulling latest changes (Azure DevOps)")
-        await loop.run_in_executor(None, setup_azure_devops_git_credentials, sandbox_backend, pat)
-        try:
-            pull_result = await loop.run_in_executor(
-                None,
-                sandbox_backend.execute,
-                f"cd {repo_dir} && git {cred_helper_arg} pull origin $(git rev-parse --abbrev-ref HEAD)",
-            )
-            logger.debug("Git pull result: exit_code=%s", pull_result.exit_code)
-            if pull_result.exit_code != 0:
-                logger.warning(
-                    "Git pull failed with exit code %s: %s",
-                    pull_result.exit_code,
-                    pull_result.output[:200] if pull_result.output else "",
-                )
-        except Exception:
-            logger.exception("Failed to execute git pull")
-            raise
-        finally:
-            await loop.run_in_executor(None, cleanup_git_credentials, sandbox_backend)
-
-        logger.info("Repo updated at %s", repo_dir)
-        return repo_dir
-
-    logger.info("Cloning Azure DevOps repo to %s", repo_dir)
-    await loop.run_in_executor(None, setup_azure_devops_git_credentials, sandbox_backend, pat)
-    try:
-        result = await loop.run_in_executor(
-            None,
-            sandbox_backend.execute,
-            f"git {cred_helper_arg} clone {safe_clean_url} {safe_repo_dir}",
-        )
-        logger.debug("Git clone result: exit_code=%s", result.exit_code)
-    except Exception:
-        logger.exception("Failed to execute git clone")
-        raise
-    finally:
-        await loop.run_in_executor(None, cleanup_git_credentials, sandbox_backend)
-
-    if result.exit_code != 0:
-        msg = (
-            f"Failed to clone Azure DevOps repo {organization}/{project}/"
-            f"{repository_name}: {result.output}"
-        )
-        logger.error(msg)
-        raise RuntimeError(msg)
-
-    logger.info("Azure DevOps repo cloned successfully at %s", repo_dir)
-    return repo_dir
+    clean_url = azure_devops_https_clone_url(organization, project, repository_name)
+    return await _clone_or_pull_git_repo_in_sandbox(
+        sandbox_backend,
+        repo_dir=repo_dir,
+        clean_url=clean_url,
+        token=pat,
+        setup_credentials=_setup_ado_creds,
+        pull_log_message="(Azure DevOps)",
+        clone_started_log=f"Cloning Azure DevOps repo to {repo_dir}",
+        clone_failure_prefix=(
+            f"Failed to clone Azure DevOps repo {organization}/{project}/{repository_name}: "
+        ),
+    )
 
 
 async def _recreate_sandbox(
@@ -390,10 +343,10 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
                 str(repo_owner),
                 str(repo_project),
                 str(repo_name),
-                github_token,
+                scm_token,
             )
         return await _clone_or_pull_repo_in_sandbox(
-            sb, str(repo_owner), str(repo_name), github_token
+            sb, str(repo_owner), str(repo_name), scm_token
         )
 
     if thread_id is None or not graph_loaded_for_execution(config):
@@ -403,7 +356,7 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
             tools=[],
         ).with_config(config)
 
-    github_token, new_encrypted = await resolve_github_token(config, thread_id)
+    scm_token, new_encrypted = await resolve_scm_token(config, thread_id)
     config["metadata"]["github_token_encrypted"] = new_encrypted
 
     sandbox_backend = SANDBOX_BACKENDS.get(thread_id)
@@ -428,7 +381,7 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
                     thread_id,
                 )
                 sandbox_backend, repo_dir = await _recreate_sandbox(
-                    thread_id, repo_config, git_token=github_token
+                    thread_id, repo_config, git_token=scm_token
                 )
             except Exception:
                 logger.exception("Failed to pull repo in cached sandbox")
@@ -496,7 +449,7 @@ async def get_agent(config: RunnableConfig) -> Pregel:  # noqa: PLR0915
                     thread_id,
                 )
                 sandbox_backend, repo_dir = await _recreate_sandbox(
-                    thread_id, repo_config, git_token=github_token
+                    thread_id, repo_config, git_token=scm_token
                 )
             except Exception:
                 logger.exception("Failed to pull repo in existing sandbox")

@@ -20,6 +20,7 @@ from .utils.auth import (
     persist_encrypted_github_token,
     resolve_github_token_from_email,
 )
+from .utils.azure_devops import resolve_azure_devops_pat
 from .utils.comments import get_recent_comments
 from .utils.github_app import get_github_app_installation_token
 from .utils.github_comments import (
@@ -897,25 +898,47 @@ async def process_azure_devops_work_item(
     repo_config: dict[str, Any],
 ) -> None:
     """Start or queue an agent run from an Azure DevOps work item (Service Hook)."""
-    pat = os.environ.get("AZURE_DEVOPS_PAT", "")
+    pat = resolve_azure_devops_pat(None)
     if not pat:
-        logger.error("AZURE_DEVOPS_PAT not set; cannot process work item %s", work_item_id)
+        logger.error(
+            "No Azure DevOps PAT for work item %s (set AZURE_DEVOPS_PAT on the webapp)",
+            work_item_id,
+        )
         return
 
     thread_id = generate_thread_id_from_azure_devops_work_item(
         organization, project, work_item_id
     )
 
-    item = await get_work_item(organization, project, work_item_id, pat)
-    if not item:
-        logger.error("Failed to load work item %s", work_item_id)
-        return
+    async with httpx.AsyncClient(timeout=30.0) as http_client:
+        item = await get_work_item(
+            organization, project, work_item_id, pat, client=http_client
+        )
+        if not item:
+            logger.error(
+                "Failed to load work item %s (org=%s project=%s)",
+                work_item_id,
+                organization,
+                project,
+            )
+            return
 
-    comments = await get_work_item_comments(organization, project, work_item_id, pat)
+        comments = await get_work_item_comments(
+            organization, project, work_item_id, pat, client=http_client
+        )
+    logger.debug(
+        "Azure DevOps webhook: loaded work item %s (%s/%s) with %s comment(s) for trigger check",
+        work_item_id,
+        organization,
+        project,
+        len(comments),
+    )
     if not azure_devops_latest_user_comment_triggers_agent(comments):
         logger.info(
-            "Skipping Azure DevOps work item %s: latest user comment does not mention @openswe",
+            "Skipping Azure DevOps work item %s (%s/%s): latest user comment does not mention @openswe",
             work_item_id,
+            organization,
+            project,
         )
         return
 

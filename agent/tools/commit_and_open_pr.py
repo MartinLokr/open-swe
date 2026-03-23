@@ -1,10 +1,10 @@
 import asyncio
 import logging
-import os
 from typing import Any
 
 from langgraph.config import get_config
 
+from ..utils.azure_devops import azure_devops_git_credential_host, resolve_azure_devops_pat
 from ..utils.github import (
     git_add_all,
     git_checkout_branch,
@@ -182,18 +182,20 @@ def commit_and_open_pr(
                 }
 
         if scm == "azure_devops":
-            scm_token = os.environ.get("AZURE_DEVOPS_PAT") or configurable.get(
-                "azure_devops_pat",
+            ado_org = azure_devops_organization(repo_config)
+            scm_token = resolve_azure_devops_pat(configurable)
+            cred_host = (
+                azure_devops_git_credential_host(ado_org) if ado_org else "dev.azure.com"
             )
-            cred_host = "dev.azure.com"
             if not scm_token:
                 logger.error(
-                    "commit_and_open_pr missing AZURE_DEVOPS_PAT for thread %s",
+                    "commit_and_open_pr missing Azure DevOps PAT for thread %s "
+                    "(AZURE_DEVOPS_PAT or configurable.azure_devops_pat)",
                     thread_id,
                 )
                 return {
                     "success": False,
-                    "error": "Missing Azure DevOps PAT (set AZURE_DEVOPS_PAT)",
+                    "error": "Missing Azure DevOps PAT (set AZURE_DEVOPS_PAT or configurable.azure_devops_pat)",
                     "pr_url": None,
                 }
         else:

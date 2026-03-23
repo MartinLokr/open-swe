@@ -14,10 +14,11 @@ from langgraph.graph.state import RunnableConfig
 from langgraph_sdk import get_client
 
 from ..encryption import encrypt_token
+from .azure_devops import resolve_azure_devops_pat
+from .azure_devops_boards import add_work_item_comment
 from .github_app import get_github_app_installation_token
 from .github_token import get_github_token_from_thread
 from .github_user_email_map import GITHUB_USER_EMAIL_MAP
-from .azure_devops_boards import add_work_item_comment
 from .linear import comment_on_linear_issue
 from .slack import post_slack_ephemeral_message, post_slack_thread_reply
 
@@ -274,7 +275,7 @@ async def leave_failure_comment(
         org = wi.get("organization")
         proj = wi.get("project")
         wid = wi.get("id")
-        pat = os.environ.get("AZURE_DEVOPS_PAT", "")
+        pat = resolve_azure_devops_pat(configurable if isinstance(configurable, dict) else None)
         if org and proj and wid is not None and pat:
             await add_work_item_comment(str(org), str(proj), int(wid), pat, message)
         else:
@@ -377,33 +378,27 @@ async def _resolve_bot_installation_token(thread_id: str) -> tuple[str, str]:
     return bot_token, encrypted
 
 
-async def resolve_github_token(config: RunnableConfig, thread_id: str) -> tuple[str, str]:
-    """Resolve a GitHub token from the run config based on the source.
-
-    Routes to the correct auth method depending on whether the run was
-    triggered from GitHub (login-based) or Linear/Slack (email-based).
-
-    In bot-token-only mode (LANGSMITH_API_KEY_PROD set without
-    X_SERVICE_AUTH_JWT_SECRET), the GitHub App installation token is used
-    for all operations instead of per-user OAuth tokens.
-
-    Returns:
-        (github_token, new_encrypted) tuple.
-
-    Raises:
-        RuntimeError: If source is missing or token resolution fails.
-    """
+async def resolve_azure_devops_token(
+    config: RunnableConfig, thread_id: str
+) -> tuple[str, str]:
+    """Resolve Azure DevOps PAT and persist it (same storage key as GitHub for thread metadata)."""
     configurable = config["configurable"]
-    repo_cfg = configurable.get("repo") or {}
-    scm = (repo_cfg.get("scm_provider") or "github").lower()
-    if scm == "azure_devops":
-        pat = os.environ.get("AZURE_DEVOPS_PAT") or configurable.get("azure_devops_pat")
-        if not pat:
-            logger.error("Missing AZURE_DEVOPS_PAT for Azure DevOps repo (thread %s)", thread_id)
-            raise RuntimeError("Azure DevOps PAT required (set AZURE_DEVOPS_PAT)")
-        encrypted = await persist_encrypted_github_token(thread_id, pat)
-        return pat, encrypted
+    pat = resolve_azure_devops_pat(configurable)
+    if not pat:
+        logger.error(
+            "Missing Azure DevOps PAT for thread %s (set AZURE_DEVOPS_PAT or configurable.azure_devops_pat)",
+            thread_id,
+        )
+        raise RuntimeError(
+            "Azure DevOps PAT required (set AZURE_DEVOPS_PAT or configurable.azure_devops_pat)"
+        )
+    encrypted = await persist_encrypted_github_token(thread_id, pat)
+    return pat, encrypted
 
+
+async def _resolve_github_scm_token(config: RunnableConfig, thread_id: str) -> tuple[str, str]:
+    """GitHub App installation token or per-user OAuth for GitHub-hosted repos."""
+    configurable = config["configurable"]
     if is_bot_token_only_mode():
         return await _resolve_bot_installation_token(thread_id)
 
@@ -426,3 +421,23 @@ async def resolve_github_token(config: RunnableConfig, thread_id: str) -> tuple[
     except ValueError as exc:
         logger.error("GitHub auth failed for thread %s: %s", thread_id, str(exc))
         raise RuntimeError(str(exc)) from exc
+
+
+async def resolve_scm_token(config: RunnableConfig, thread_id: str) -> tuple[str, str]:
+    """Resolve credentials for the configured SCM (GitHub OAuth/App or Azure DevOps PAT).
+
+    Returns:
+        (token, new_encrypted) — token is a GitHub token or Azure PAT; encrypted blob uses
+        the historical ``github_token_encrypted`` thread metadata key for both.
+    """
+    repo_cfg = config["configurable"].get("repo") or {}
+    scm = (repo_cfg.get("scm_provider") or "github").lower()
+    logger.debug("Resolving SCM token for thread %s scm_provider=%s", thread_id, scm)
+    if scm == "azure_devops":
+        return await resolve_azure_devops_token(config, thread_id)
+    return await _resolve_github_scm_token(config, thread_id)
+
+
+async def resolve_github_token(config: RunnableConfig, thread_id: str) -> tuple[str, str]:
+    """Deprecated: use ``resolve_scm_token`` (same behavior)."""
+    return await resolve_scm_token(config, thread_id)

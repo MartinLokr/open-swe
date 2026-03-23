@@ -127,10 +127,11 @@ def setup_git_credentials(sandbox_backend: SandboxBackendProtocol, github_token:
 
 
 def setup_azure_devops_git_credentials(
-    sandbox_backend: SandboxBackendProtocol, pat: str
+    sandbox_backend: SandboxBackendProtocol, pat: str, *, credential_host: str | None = None,
 ) -> None:
-    """Write Azure DevOps PAT for HTTPS git against dev.azure.com."""
-    sandbox_backend.write(_CRED_FILE_PATH, f"https://pat:{pat}@dev.azure.com\n")
+    """Write Azure DevOps PAT for HTTPS git (cloud or on-premises host)."""
+    host = credential_host or "dev.azure.com"
+    sandbox_backend.write(_CRED_FILE_PATH, f"https://pat:{pat}@{host}\n")
     sandbox_backend.execute(f"chmod 600 {_CRED_FILE_PATH}")
 
 

@@ -6,6 +6,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from agent.utils.azure_devops import (
+    azure_devops_git_credential_host,
+    azure_devops_https_clone_url,
+    resolve_azure_devops_pat,
+)
 from agent.utils.azure_devops_project_repo_map import get_azure_devops_repo_config_for_project
 from agent.utils.azure_devops_webhook import (
     azure_devops_latest_user_comment_triggers_agent,
@@ -61,6 +66,27 @@ def test_verify_azure_devops_webhook_secret() -> None:
     assert verify_azure_devops_webhook_secret(req, "my-secret-value", header_name="X-Test")
     assert not verify_azure_devops_webhook_secret(req, "other", header_name="X-Test")
     assert not verify_azure_devops_webhook_secret(req, "", header_name="X-Test")
+
+
+def test_azure_devops_https_clone_url_matches_org_base() -> None:
+    u = azure_devops_https_clone_url("contoso", "MyProject", "my-repo")
+    assert "dev.azure.com/contoso/" in u.replace("https://", "")
+    assert u.endswith("/MyProject/_git/my-repo.git")
+    onprem = "https://tfs.example.com/DefaultCollection"
+    u2 = azure_devops_https_clone_url(onprem, "Proj", "r")
+    assert u2 == "https://tfs.example.com/DefaultCollection/Proj/_git/r.git"
+
+
+def test_azure_devops_git_credential_host() -> None:
+    assert azure_devops_git_credential_host("fabrikam") == "dev.azure.com"
+    assert azure_devops_git_credential_host("https://ado.contoso.com/tfs/X") == "ado.contoso.com"
+
+
+def test_resolve_azure_devops_pat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AZURE_DEVOPS_PAT", raising=False)
+    assert resolve_azure_devops_pat({"azure_devops_pat": "  secret  "}) == "secret"
+    monkeypatch.setenv("AZURE_DEVOPS_PAT", "from-env")
+    assert resolve_azure_devops_pat({"azure_devops_pat": "ignored"}) == "from-env"
 
 
 def test_get_azure_devops_repo_config_for_project(monkeypatch: pytest.MonkeyPatch) -> None:

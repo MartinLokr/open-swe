@@ -1,10 +1,9 @@
-import asyncio
-import os
 from typing import Any
 
 from langgraph.config import get_config
 
-from ..utils.azure_devops_boards import add_work_item_comment
+from ..utils.azure_devops import resolve_azure_devops_pat
+from ..utils.azure_devops_boards import add_work_item_comment_sync
 
 
 def azure_devops_work_item_comment(comment_body: str) -> dict[str, Any]:
@@ -33,10 +32,8 @@ def azure_devops_work_item_comment(comment_body: str) -> dict[str, Any]:
                 "(missing azure_devops_work_item in config)."
             ),
         }
-    pat = os.environ.get("AZURE_DEVOPS_PAT") or configurable.get("azure_devops_pat")
+    pat = resolve_azure_devops_pat(configurable)
     if not pat:
         return {"success": False, "error": "Missing AZURE_DEVOPS_PAT"}
-    ok = asyncio.run(
-        add_work_item_comment(str(org), str(proj), int(wid), str(pat), comment_body)
-    )
+    ok = add_work_item_comment_sync(str(org), str(proj), int(wid), str(pat), comment_body)
     return {"success": ok}

@@ -328,6 +328,7 @@ ALLOWED_GITHUB_ORGS=""                 # e.g. "my-org,my-other-org"
 # === Azure DevOps Git (optional) ===
 # Only when configurable.repo uses scm_provider: azure_devops — see CUSTOMIZATION.md §7
 AZURE_DEVOPS_PAT=""                    # PAT: Code + PRs; add Work items (Read & write) for Boards webhook
+# configurable.azure_devops_pat is used only if env is unset (e.g. advanced LangGraph config).
 # === Azure DevOps Service Hook (optional, Boards → agent) ===
 AZURE_DEVOPS_WEBHOOK_SECRET=""         # Must match custom HTTP header on the subscription
 # AZURE_DEVOPS_WEBHOOK_SECRET_HEADER="X-Azure-DevOps-Webhook-Secret"

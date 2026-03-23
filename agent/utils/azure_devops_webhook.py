@@ -39,7 +39,12 @@ def verify_azure_devops_webhook_secret(
 
 
 def azure_devops_service_hook_should_process(payload: dict[str, Any]) -> bool:
-    """Return True if event type is supported and body mentions @openswe (case-insensitive)."""
+    """Return True if event type is supported and body mentions @openswe (case-insensitive).
+
+    The @openswe check on raw payload text is a cheap filter before any REST calls;
+    ``azure_devops_latest_user_comment_triggers_agent`` remains authoritative
+    using the comments API after work item load.
+    """
     event_type = (payload.get("eventType") or "").strip()
     if event_type not in SUPPORTED_EVENT_TYPES:
         logger.debug("Ignoring Azure DevOps webhook event type: %s", event_type)

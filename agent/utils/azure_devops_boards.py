@@ -8,12 +8,16 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-from .azure_devops import _basic_headers, _org_base_url
+from .azure_devops import basic_auth_headers, org_base_url
 
 logger = logging.getLogger(__name__)
 
 WIT_API_VERSION = "7.1"
 COMMENTS_API_VERSION = "7.1-preview.3"
+
+# Max comments to load for trigger checks and prompt context (pagination cap).
+_MAX_COMMENTS_TO_FETCH = 500
+_COMMENTS_PAGE_SIZE = 200
 
 # Prefix for agent-posted comments; webhooks should ignore these to avoid loops.
 OPEN_SWE_WORK_ITEM_COMMENT_PREFIX = "[Open SWE]"
@@ -78,25 +82,45 @@ async def get_work_item(
     project: str,
     work_item_id: int,
     pat: str,
+    *,
+    client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any] | None:
     """Fetch a work item (fields) via WIT REST."""
-    base = _org_base_url(organization)
+    base = org_base_url(organization)
     proj = quote(project, safe="")
     url = f"{base}/{proj}/_apis/wit/workitems/{work_item_id}"
+    own_client = client is None
+    if own_client:
+        client = httpx.AsyncClient(timeout=30.0)
+    assert client is not None
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(
-                url,
-                headers=_basic_headers(pat),
-                params={"api-version": WIT_API_VERSION},
+        r = await client.get(
+            url,
+            headers=basic_auth_headers(pat),
+            params={"api-version": WIT_API_VERSION},
+        )
+        if r.status_code != 200:  # noqa: PLR2004
+            logger.error(
+                "Azure DevOps get work item failed org=%s project=%s id=%s status=%s: %s",
+                organization,
+                project,
+                work_item_id,
+                r.status_code,
+                r.text[:500],
             )
-            if r.status_code != 200:  # noqa: PLR2004
-                logger.error("Azure DevOps get work item failed %s: %s", r.status_code, r.text[:500])
-                return None
-            return r.json()
+            return None
+        return r.json()
     except httpx.HTTPError:
-        logger.exception("Azure DevOps get work item HTTP error")
+        logger.exception(
+            "Azure DevOps get work item HTTP error org=%s project=%s id=%s",
+            organization,
+            project,
+            work_item_id,
+        )
         return None
+    finally:
+        if own_client:
+            await client.aclose()
 
 
 async def get_work_item_comments(
@@ -104,26 +128,68 @@ async def get_work_item_comments(
     project: str,
     work_item_id: int,
     pat: str,
+    *,
+    client: httpx.AsyncClient | None = None,
 ) -> list[dict[str, Any]]:
-    """List comments (newest last in API; we return as-is)."""
-    base = _org_base_url(organization)
+    """List comments (API returns oldest first; newest last). Paginates up to cap."""
+    base = org_base_url(organization)
     proj = quote(project, safe="")
     url = f"{base}/{proj}/_apis/wit/workItems/{work_item_id}/comments"
+    own_client = client is None
+    if own_client:
+        client = httpx.AsyncClient(timeout=30.0)
+    assert client is not None
+    aggregated: list[dict[str, Any]] = []
+    continuation: str | None = None
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(
-                url,
-                headers=_basic_headers(pat),
-                params={"api-version": COMMENTS_API_VERSION, "$top": 50},
-            )
+        while len(aggregated) < _MAX_COMMENTS_TO_FETCH:
+            params: dict[str, Any] = {
+                "api-version": COMMENTS_API_VERSION,
+                "$top": _COMMENTS_PAGE_SIZE,
+            }
+            if continuation:
+                params["continuationToken"] = continuation
+            r = await client.get(url, headers=basic_auth_headers(pat), params=params)
             if r.status_code != 200:  # noqa: PLR2004
-                logger.warning("Azure DevOps list comments failed %s: %s", r.status_code, r.text[:400])
-                return []
+                logger.warning(
+                    "Azure DevOps list comments failed org=%s project=%s id=%s status=%s: %s",
+                    organization,
+                    project,
+                    work_item_id,
+                    r.status_code,
+                    r.text[:400],
+                )
+                return aggregated
             data = r.json()
-            return list(data.get("comments", data.get("value", [])))
+            batch = list(data.get("comments", data.get("value", [])))
+            aggregated.extend(batch)
+            continuation = data.get("continuationToken") if isinstance(data, dict) else None
+            if continuation:
+                logger.debug(
+                    "Azure DevOps work item %s comments: fetched %s more (total so far %s)",
+                    work_item_id,
+                    len(batch),
+                    len(aggregated),
+                )
+            if not continuation or not batch:
+                break
+        logger.debug(
+            "Azure DevOps work item %s: loaded %s comment(s)",
+            work_item_id,
+            len(aggregated),
+        )
+        return aggregated
     except httpx.HTTPError:
-        logger.exception("Azure DevOps list comments HTTP error")
-        return []
+        logger.exception(
+            "Azure DevOps list comments HTTP error org=%s project=%s id=%s",
+            organization,
+            project,
+            work_item_id,
+        )
+        return aggregated
+    finally:
+        if own_client:
+            await client.aclose()
 
 
 async def add_work_item_comment(
@@ -132,25 +198,97 @@ async def add_work_item_comment(
     work_item_id: int,
     pat: str,
     text: str,
+    *,
+    client: httpx.AsyncClient | None = None,
 ) -> bool:
     """Add a markdown comment to the work item."""
-    base = _org_base_url(organization)
+    base = org_base_url(organization)
+    proj = quote(project, safe="")
+    url = f"{base}/{proj}/_apis/wit/workItems/{work_item_id}/comments"
+    prefixed = f"{OPEN_SWE_WORK_ITEM_COMMENT_PREFIX} {text}".strip()
+    own_client = client is None
+    if own_client:
+        client = httpx.AsyncClient(timeout=30.0)
+    assert client is not None
+    try:
+        r = await client.post(
+            url,
+            headers=basic_auth_headers(pat),
+            params={"api-version": COMMENTS_API_VERSION},
+            json={"text": prefixed},
+        )
+        if r.status_code in (200, 201):  # noqa: PLR2004
+            logger.debug(
+                "Azure DevOps work item comment added org=%s project=%s id=%s",
+                organization,
+                project,
+                work_item_id,
+            )
+            return True
+        logger.warning(
+            "Azure DevOps add comment failed org=%s project=%s id=%s status=%s: %s",
+            organization,
+            project,
+            work_item_id,
+            r.status_code,
+            r.text[:500],
+        )
+    except httpx.HTTPError:
+        logger.exception(
+            "Azure DevOps add comment HTTP error org=%s project=%s id=%s",
+            organization,
+            project,
+            work_item_id,
+        )
+    finally:
+        if own_client:
+            await client.aclose()
+    return False
+
+
+def add_work_item_comment_sync(
+    organization: str,
+    project: str,
+    work_item_id: int,
+    pat: str,
+    text: str,
+) -> bool:
+    """Sync POST for work item comment (for sync LangGraph tools; avoids asyncio.run)."""
+    base = org_base_url(organization)
     proj = quote(project, safe="")
     url = f"{base}/{proj}/_apis/wit/workItems/{work_item_id}/comments"
     prefixed = f"{OPEN_SWE_WORK_ITEM_COMMENT_PREFIX} {text}".strip()
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.post(
+        with httpx.Client(timeout=30.0) as client:
+            r = client.post(
                 url,
-                headers=_basic_headers(pat),
+                headers=basic_auth_headers(pat),
                 params={"api-version": COMMENTS_API_VERSION},
                 json={"text": prefixed},
             )
             if r.status_code in (200, 201):  # noqa: PLR2004
+                logger.debug(
+                    "Azure DevOps work item comment added (sync) org=%s project=%s id=%s",
+                    organization,
+                    project,
+                    work_item_id,
+                )
                 return True
-            logger.warning("Azure DevOps add comment failed %s: %s", r.status_code, r.text[:500])
+            logger.warning(
+                "Azure DevOps add comment failed org=%s project=%s id=%s status=%s: %s",
+                organization,
+                project,
+                work_item_id,
+                r.status_code,
+                r.text[:500],
+            )
     except httpx.HTTPError:
-        logger.exception("Azure DevOps add comment HTTP error")
+        logger.exception(
+            "Azure DevOps add comment HTTP error (sync) org=%s project=%s id=%s",
+            organization,
+            project,
+            work_item_id,
+        )
     return False
 
 
@@ -160,7 +298,7 @@ def work_item_web_url(
     work_item_id: int,
 ) -> str:
     """Human-readable work item URL."""
-    base = _org_base_url(organization).rstrip("/")
+    base = org_base_url(organization).rstrip("/")
     proj = quote(project, safe="")
     return f"{base}/{proj}/_workitems/edit/{work_item_id}"
 
@@ -170,7 +308,7 @@ def format_comments_for_prompt(comments: list[dict[str, Any]]) -> str:
     if not comments:
         return ""
     lines = ["\n\n## Discussion:\n"]
-    for c in comments[-20:]:
+    for c in comments[-30:]:
         author = "User"
         modified_by = c.get("modifiedBy") or c.get("createdBy")
         if isinstance(modified_by, dict):
